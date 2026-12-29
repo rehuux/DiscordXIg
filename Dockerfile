@@ -10,7 +10,9 @@ ENV NODE_ENV=production \
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     chromium \
+    fonts-dejavu-core \
     fonts-liberation \
+    fonts-noto-core \
     fonts-noto-color-emoji \
     libasound2 \
     libatk-bridge2.0-0 \

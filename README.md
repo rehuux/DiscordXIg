@@ -104,3 +104,9 @@ npm install
 npm run build        # downloads Chrome for Puppeteer (not needed on Railway/Docker)
 npm start
 ```
+
+## 6. What's new in 2.0.3 (card text fix)
+
+- **Emoji / Urdu / Arabic text on the card is no longer rendered as □ boxes.** The card uses a font fallback stack (`Noto Sans`, `Noto Sans Arabic`, `Noto Sans Devanagari`, `DejaVu Sans`, `Liberation Sans`, `Noto Color Emoji`) and the Dockerfile now installs `fonts-dejavu-core`, `fonts-noto-core` and `fonts-noto-color-emoji`, so emoji and right-to-left scripts draw as real glyphs.
+- **Layout now fits the content:** stat columns are evenly spread across the full card width, avatar image uses cover-fit (never stretched), bio wraps with a divider line and the card height is computed from the number of bio lines (no dead space at the bottom, max 6 lines with `…`).
+- No changes to commands, DB, or startup behaviour.
