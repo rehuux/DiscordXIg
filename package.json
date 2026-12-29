@@ -1,6 +1,6 @@
 {
   "name": "ig-monitor-bot-v2",
-  "version": "2.0.1",
+  "version": "2.0.2",
   "description": "Instagram ban/unban monitor",
   "main": "index.js",
   "bin": "index.js",
@@ -13,7 +13,9 @@
     "node": ">=18"
   },
   "pkg": {
-    "targets": ["node18-win-x64"],
+    "targets": [
+      "node18-win-x64"
+    ],
     "outputPath": "dist",
     "assets": [
       "channels.json",

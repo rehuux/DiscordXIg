@@ -89,6 +89,14 @@ Owner commands:
 - **Healthcheck:** if Railway exposes a port (`PORT` variable), the bot answers `200 ok` on it automatically.
 - **First run:** after invite, run `,guildaccess add <serverId>` from an owner account so the server is allowed to use commands.
 
+## 5. What's new in 2.0.2 (profile card fix)
+
+- The profile card image now **always** shows the three counters: **posts**, **followers**, **following** (with clear labels), even when a value is missing (shown as `—`). The old card clipped the stats on some layouts.
+- Counters are read from **three sources** so they don't come back empty: `og:description` meta, `meta name="description"`, and the profile JSON embedded in the page (`edge_followed_by.count` / `edge_follow.count` / `edge_owner_to_timeline_media.count`).
+- If Instagram serves a **login wall**, the bot now falls back to Instagram's web profile JSON endpoint and retries instead of reporting a fake "banned".
+- Profile bio is extracted and shown on the card when available.
+- New file: `card.js` (shared card renderer used by the bot).
+
 ## Local run (Windows / Linux)
 
 ```bash

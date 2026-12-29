@@ -208,47 +208,121 @@ async function checkOnceInner(username) {
       } catch (_) {}
     });
 
-    await page.goto(`https://www.instagram.com/${username}/`, {
+    const resp = await page.goto(`https://www.instagram.com/${username}/`, {
       waitUntil: 'domcontentloaded',
       timeout: 60000
     });
+    const httpStatus = resp ? resp.status() : 0;
 
     // Wait for meta tags to load
     await new Promise(r => setTimeout(r, 4000));
 
     const data = await page.evaluate(() => {
-      const ogDesc = document.querySelector('meta[property="og:description"]');
-      const ogImg  = document.querySelector('meta[property="og:image"]');
+      const contentOf = (sel) => {
+        const el = document.querySelector(sel);
+        return el ? (el.getAttribute('content') || '') : '';
+      };
+      const html = document.documentElement ? document.documentElement.innerHTML : '';
+      const pageText = document.body && document.body.innerText ? document.body.innerText.slice(0, 2500) : '';
+      const bioMatch = html.match(/"biography"\s*:\s*"((?:[^"\\]|\\.)*)"/);
+      let bio = '';
+      if (bioMatch) {
+        try { bio = JSON.parse('"' + bioMatch[1] + '"'); } catch (_) { bio = bioMatch[1].replace(/\\n/g, '\n'); }
+      }
+      const countFrom = (re) => {
+        const m = html.match(re);
+        return m ? m[1] : null;
+      };
       let verified = false;
       try {
-        const html = document.documentElement ? document.documentElement.innerHTML : '';
         if (/"is_verified"\s*:\s*true/.test(html)) verified = true;
+        if (!verified && /"verified"\s*:\s*true/.test(html)) verified = true;
         if (!verified && document.querySelector('svg[aria-label="Verified"]')) verified = true;
       } catch (_) {}
       return {
-        desc: ogDesc ? ogDesc.getAttribute('content') : '',
-        img:  ogImg  ? ogImg.getAttribute('content')  : '',
-        verified
+        ogDesc: contentOf('meta[property="og:description"]'),
+        metaDesc: contentOf('meta[name="description"]'),
+        ogImg: contentOf('meta[property="og:image"]'),
+        url: location.href,
+        pageText,
+        bio,
+        verified,
+        jsonCounts: {
+          followers: countFrom(/"edge_followed_by"\s*:\s*\{\s*"count"\s*:\s*(\d+)/) || countFrom(/"follower_count"\s*:\s*(\d+)/),
+          following: countFrom(/"edge_follow"\s*:\s*\{\s*"count"\s*:\s*(\d+)/) || countFrom(/"following_count"\s*:\s*(\d+)/),
+          posts: countFrom(/"edge_owner_to_timeline_media"\s*:\s*\{\s*"count"\s*:\s*(\d+)/) || countFrom(/"media_count"\s*:\s*(\d+)/)
+        }
       };
     });
 
-    const raw = data.desc || '';
-    console.log(`[check] ${username} og:description:`, raw.substring(0, 100));
+    const raw = data.ogDesc || data.metaDesc || '';
+    console.log(`[check] ${username} description:`, raw.substring(0, 100));
 
-    const numPat  = '([\\d,.]+[KMBkmb]?)';
-    const fMatch  = raw.match(new RegExp(numPat + '\\s*Followers?', 'i'));
-    const foMatch = raw.match(new RegExp(numPat + '\\s*Following', 'i'));
-    const pMatch  = raw.match(new RegExp(numPat + '\\s*Posts?', 'i'));
+    const numPat = '([\\d,.]+\\s*[KMBkmb]?)';
+    const parseStats = (text) => {
+      if (!text) return { followers: null, following: null, posts: null };
+      const fMatch  = text.match(new RegExp(numPat + '\\s*Followers?', 'i'));
+      const foMatch = text.match(new RegExp(numPat + '\\s*Following', 'i'));
+      const pMatch  = text.match(new RegExp(numPat + '\\s*Posts?', 'i'));
+      return {
+        followers: fMatch  ? parseNum(fMatch[1].replace(/\s+/g, ''))  : null,
+        following: foMatch ? parseNum(foMatch[1].replace(/\s+/g, '')) : null,
+        posts:     pMatch  ? parseNum(pMatch[1].replace(/\s+/g, ''))     : null
+      };
+    };
 
-    const followers = fMatch  ? parseNum(fMatch[1])  : null;
-    const following = foMatch ? parseNum(foMatch[1]) : null;
-    const posts     = pMatch  ? parseNum(pMatch[1])  : null;
+    const fromOg   = parseStats(data.ogDesc);
+    const fromMeta = parseStats(data.metaDesc);
+    const jc       = data.jsonCounts || {};
 
-    console.log(`[check] ${username} parsed: followers=${followers}, following=${following}`);
+    let followers = fromOg.followers || fromMeta.followers || jc.followers || null;
+    let following = fromOg.following || fromMeta.following || jc.following || null;
+    let posts     = fromOg.posts     || fromMeta.posts     || jc.posts     || null;
+    let bio       = data.bio || '';
+
+    const onLoginWall = /\/accounts\/login/i.test(data.url || '') || /Log in to Instagram/i.test(data.pageText || '');
+
+    // Fallback: Instagram's own JSON endpoint with the public web app id.
+    // Needed when the profile HTML is a login wall or serves no counters.
+    if ((!followers || !following || !posts) && onLoginWall) {
+      const apiRes = await page.evaluate(async (user) => {
+        try {
+          const r = await fetch(`https://www.instagram.com/api/v1/users/web_profile_info/?username=${encodeURIComponent(user)}`, {
+            headers: { 'x-ig-app-id': '936619743392459', 'x-requested-with': 'XMLHttpRequest' },
+            credentials: 'include'
+          });
+          if (!r.ok) return null;
+          const j = await r.json();
+          const u = j && j.data && j.data.user;
+          if (!u) return null;
+          return {
+            followers: u.edge_followed_by ? u.edge_followed_by.count : (u.follower_count ?? null),
+            following: u.edge_follow ? u.edge_follow.count : (u.following_count ?? null),
+            posts: u.edge_owner_to_timeline_media ? u.edge_owner_to_timeline_media.count : (u.media_count ?? null),
+            pic: u.profile_pic_url_hd || u.profile_pic_url || '',
+            bio: u.biography || '',
+            verified: !!u.is_verified
+          };
+        } catch (_) {
+          return null;
+        }
+      }, username).catch(() => null);
+
+      if (apiRes) {
+        if (!followers && apiRes.followers != null) followers = String(apiRes.followers);
+        if (!following && apiRes.following != null) following = String(apiRes.following);
+        if (!posts && apiRes.posts != null)         posts     = String(apiRes.posts);
+        if (!data.ogImg && apiRes.pic) data.ogImg = apiRes.pic;
+        if (apiRes.bio) bio = apiRes.bio;
+        if (apiRes.verified) data.verified = true;
+      }
+    }
+
+    console.log(`[check] ${username} parsed: followers=${followers}, following=${following}, posts=${posts}`);
 
     // Fetch real profile pic using browser's XHR (uses browser session/cookies)
     let profilePic = null;
-    if (data.img) {
+    if (data.ogImg) {
       try {
         const b64 = await page.evaluate(async (url) => {
           return new Promise((resolve) => {
@@ -270,7 +344,7 @@ async function checkOnceInner(username) {
             xhr.ontimeout = () => resolve(null);
             xhr.send();
           });
-        }, data.img);
+        }, data.ogImg);
 
         if (b64) {
           profilePic = Buffer.from(b64, 'base64');
@@ -284,8 +358,15 @@ async function checkOnceInner(username) {
     await browser.close();
     browser = null;
 
-    const banned = !followers && !following;
-    return { banned, followers, following, posts, profilePic, bio: '', isVerified: !!data.verified };
+    const pageUnavailable = /page isn'?t available|Sorry, this page|link you followed may be broken/i.test(data.pageText || '');
+    const hasStats = !!(followers || following);
+    if (!hasStats && !pageUnavailable && onLoginWall) {
+      // Login wall with no counters — treat as a fetch problem, not a ban.
+      console.log(`[check] ${username} blocked by login wall, retrying later`);
+      return null;
+    }
+    const banned = !hasStats && (pageUnavailable || httpStatus === 404);
+    return { banned, followers, following, posts, profilePic, bio, isVerified: !!data.verified };
 
   } catch (err) {
     console.error(`[check] Puppeteer error for ${username}:`, err.message);
@@ -385,192 +466,21 @@ async function notifyDmUsers(username, text) {
   } catch (_) {}
 }
 // ─── Screenshot card (canvas-based, no Puppeteer needed) ─────────────────────
-async function takeScreenshot(username, followers, following, profilePicUrl, posts, bio, verified = false) {
+async function takeScreenshot(username, followers, following, profilePicUrl, posts, bio, verified = false, badge = '') {
   try {
-    const { createCanvas, loadImage, GlobalFonts } = require('@napi-rs/canvas');
-
-    const W = 800, PAD = 28;
-    const AVATAR_SIZE = 100;
-    const BIO_MAX_W   = 500;
-
-    // Measure bio lines
-    const bioLines = [];
-    if (bio) {
-      const tempC = createCanvas(1, 1);
-      const tempX = tempC.getContext('2d');
-      tempX.font = '13px sans-serif';
-      const words = bio.split(' ');
-      let line = '';
-      for (const word of words) {
-        const test = line ? `${line} ${word}` : word;
-        if (tempX.measureText(test).width > BIO_MAX_W) {
-          if (line) bioLines.push(line);
-          line = word;
-        } else {
-          line = test;
-        }
-      }
-      if (line) bioLines.push(line);
-    }
-
-    const H = PAD + AVATAR_SIZE + PAD + (bioLines.length > 0 ? bioLines.length * 18 + 10 : 0);
-    const canvas = createCanvas(W, Math.max(H, 170));
-    const ctx    = canvas.getContext('2d');
-
-    // Background
-    ctx.fillStyle = '#000000';
-    ctx.fillRect(0, 0, W, canvas.height);
-
-    // Avatar
-    const avatarX = PAD, avatarY = PAD;
-    ctx.save();
-    ctx.beginPath();
-    ctx.arc(avatarX + AVATAR_SIZE / 2, avatarY + AVATAR_SIZE / 2, AVATAR_SIZE / 2, 0, Math.PI * 2);
-    ctx.clip();
-    if (profilePicUrl) {
-      try {
-        // profilePicUrl can be Buffer or base64 string
-        const img = await loadImage(profilePicUrl);
-        ctx.drawImage(img, avatarX, avatarY, AVATAR_SIZE, AVATAR_SIZE);
-      } catch (_) {
-        // Fallback: colored circle with initial
-        ctx.fillStyle = '#3a3a3a';
-        ctx.fillRect(avatarX, avatarY, AVATAR_SIZE, AVATAR_SIZE);
-        ctx.fillStyle = '#888';
-        ctx.font = `bold ${AVATAR_SIZE * 0.4}px sans-serif`;
-        ctx.textAlign = 'center';
-        ctx.textBaseline = 'middle';
-        ctx.fillText(username[0].toUpperCase(), avatarX + AVATAR_SIZE / 2, avatarY + AVATAR_SIZE / 2);
-        ctx.textAlign = 'left';
-        ctx.textBaseline = 'alphabetic';
-      }
-    } else {
-      // No pic — colored circle with initial
-      const colors = ['#e74c3c','#3498db','#2ecc71','#9b59b6','#f39c12','#1abc9c','#e67e22'];
-      const color  = colors[username.charCodeAt(0) % colors.length];
-      ctx.fillStyle = color;
-      ctx.fillRect(avatarX, avatarY, AVATAR_SIZE, AVATAR_SIZE);
-      ctx.fillStyle = '#fff';
-      ctx.font = `bold ${AVATAR_SIZE * 0.4}px sans-serif`;
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'middle';
-      ctx.fillText(username[0].toUpperCase(), avatarX + AVATAR_SIZE / 2, avatarY + AVATAR_SIZE / 2);
-      ctx.textAlign = 'left';
-      ctx.textBaseline = 'alphabetic';
-    }
-    ctx.restore();
-
-    // Avatar border
-    ctx.strokeStyle = '#555';
-    ctx.lineWidth   = 2;
-    ctx.beginPath();
-    ctx.arc(avatarX + AVATAR_SIZE / 2, avatarY + AVATAR_SIZE / 2, AVATAR_SIZE / 2, 0, Math.PI * 2);
-    ctx.stroke();
-
-    // Verified badge on avatar
-    if (verified) {
-      const bx = avatarX + AVATAR_SIZE - 20, by = avatarY + AVATAR_SIZE - 20;
-      ctx.fillStyle = '#0095f6';
-      ctx.beginPath();
-      ctx.arc(bx + 10, by + 10, 10, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.strokeStyle = '#fff';
-      ctx.lineWidth   = 1.8;
-      ctx.lineCap     = 'round';
-      ctx.lineJoin    = 'round';
-      ctx.beginPath();
-      ctx.moveTo(bx + 4, by + 10);
-      ctx.lineTo(bx + 8, by + 14);
-      ctx.lineTo(bx + 16, by + 6);
-      ctx.stroke();
-    }
-
-    // Right side start
-    const rx = avatarX + AVATAR_SIZE + 20;
-    let   ry = PAD + 6;
-
-    // Username
-    ctx.fillStyle = '#ffffff';
-    ctx.font      = '500 18px sans-serif';
-    ctx.fillText(username, rx, ry + 14);
-
-    // Inline verified badge next to username
-    if (verified) {
-      const uw = ctx.measureText(username).width;
-      const bx2 = rx + uw + 8, by2 = ry + 2;
-      ctx.fillStyle = '#0095f6';
-      ctx.beginPath();
-      ctx.arc(bx2 + 9, by2 + 9, 9, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.strokeStyle = '#fff';
-      ctx.lineWidth   = 1.6;
-      ctx.lineCap     = 'round';
-      ctx.lineJoin    = 'round';
-      ctx.beginPath();
-      ctx.moveTo(bx2 + 3.5, by2 + 9);
-      ctx.lineTo(bx2 + 7, by2 + 12.5);
-      ctx.lineTo(bx2 + 14.5, by2 + 5.5);
-      ctx.stroke();
-    }
-
-    ry += 30;
-
-    // Follow button
-    const btnX = rx, btnY = ry;
-    ctx.fillStyle    = '#0095f6';
-    ctx.beginPath();
-    ctx.roundRect(btnX, btnY, 80, 28, 8);
-    ctx.fill();
-    ctx.fillStyle = '#fff';
-    ctx.font      = 'bold 13px sans-serif';
-    ctx.fillText('Follow', btnX + 16, btnY + 18);
-
-    // More button
-    ctx.fillStyle = '#2e2e2e';
-    ctx.beginPath();
-    ctx.roundRect(btnX + 88, btnY, 36, 28, 8);
-    ctx.fill();
-    ctx.fillStyle = '#fff';
-    ctx.font      = 'bold 15px sans-serif';
-    ctx.fillText('···', btnX + 96, btnY + 18);
-
-    ry += 42;
-
-    // Stats — number bold on top, label small below (no overlap)
-    const stats = [
-      { num: fmtNum(posts),     label: 'posts' },
-      { num: fmtNum(followers), label: 'followers' },
-      { num: fmtNum(following), label: 'following' }
-    ];
-    const statColW = 110;
-    let sx = rx;
-    for (const s of stats) {
-      // Bold number
-      ctx.fillStyle = '#ffffff';
-      ctx.font      = 'bold 16px sans-serif';
-      ctx.fillText(s.num, sx, ry);
-      // Small grey label below
-      ctx.fillStyle = '#aaaaaa';
-      ctx.font      = '12px sans-serif';
-      ctx.fillText(s.label, sx, ry + 16);
-      sx += statColW;
-    }
-
-    ry += 34;
-
-    // Bio
-    if (bioLines.length > 0) {
-      ctx.fillStyle = '#e0e0e0';
-      ctx.font      = '13px sans-serif';
-      for (const line of bioLines) {
-        ctx.fillText(line, rx, ry);
-        ry += 18;
-      }
-    }
-
-    return canvas.toBuffer('image/png');
+    const { renderProfileCard } = require('./card');
+    return await renderProfileCard({
+      username,
+      posts,
+      followers,
+      following,
+      profilePic: profilePicUrl,
+      bio: bio || '',
+      verified: !!verified,
+      badge
+    });
   } catch (err) {
-    console.error('[screenshot] Canvas failed:', err.message);
+    console.error('[screenshot] Card failed:', err.message);
     return null;
   }
 }
