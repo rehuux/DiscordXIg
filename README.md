@@ -1,0 +1,98 @@
+# IG Monitor Bot V2 — Railway Ready
+
+Discord bot that watches Instagram accounts for ban / unban / verify / follower changes and posts alerts (with a profile card image) to Discord.
+
+---
+
+## 1. Discord setup (do this first)
+
+1. Go to https://discord.com/developers/applications → **New Application** → **Bot** → **Reset Token** → copy the token.
+2. On the **Bot** page, turn ON **Message Content Intent** (Privileged Gateway Intents).
+   - Without this the bot logs in but never sees commands.
+3. Invite the bot to your server with **Administrator** permission (or at minimum: Send Messages, Embed Links, Attach Files, Read Message History, Manage Channels).
+4. Copy your own Discord **User ID** (Discord → Settings → Advanced → Developer Mode → right-click your name → Copy User ID).
+   Put it in `OWNER_ID_1` — only owner / allowed users can run owner commands, and servers must be authorized with `,guildaccess add <serverId>`.
+
+## 2. Railway deploy
+
+### Option A — GitHub
+1. Push this folder to a GitHub repo.
+2. Railway → **New Project** → **Deploy from GitHub repo** → pick the repo.
+3. Railway auto-detects the `Dockerfile` (also declared in `railway.json`).
+4. Go to **Variables** and add:
+
+| Variable | Required | Description |
+|---|---|---|
+| `DISCORD_TOKEN` | ✅ | Bot token from Discord Developer Portal (`DISCORD_BOT_TOKEN` also accepted) |
+| `OWNER_ID_1` | ✅ (recommended) | Your Discord user ID |
+| `OWNER_ID_2` | – | Second owner ID |
+| `ALLOWED_USER_IDS` | – | Extra user IDs, comma separated |
+| `MONGODB_URI` | – | MongoDB connection string. **Optional** — if empty the bot stores data locally in `/app/data/db.json` |
+| `CHECK_INTERVAL` | – | Check interval in ms (default `90000`) |
+| `BAN_CHANNEL_ID` / `UNBAN_CHANNEL_ID` | – | Default alert channels (optional, can also be set with `,setchannel`) |
+| `DATA_DIR` | – | Local storage folder (default `/app/data`) |
+
+5. (Optional but recommended) Add a **Volume** mounted at `/app/data` so watches survive a redeploy.
+6. Deploy. In **Deploy Logs** you should see:
+
+```
+[DB] MONGODB_URI not set — using local file storage.
+[DB] Local storage ready: /app/data/db.json
+✅ Logged in as YourBot#1234
+```
+
+### Option B — Railway CLI
+```bash
+npm i -g @railway/cli
+railway login
+railway init
+railway up
+railway variables --set DISCORD_TOKEN=your_token_here --set OWNER_ID_1=your_id
+```
+
+## 3. Discord commands (default prefix `,`)
+
+```
+,watch <user>            watch for ban/unban automatically
+,banwatch <user>         watch for ban only
+,unbanwatch <user>       watch for unban only
+,multiwatch u1 u2 u3     watch several users
+,unwatch <user>          stop watching
+,check <user>            status + profile card screenshot
+,status <user>           current status
+,watchlist / ,banlist / ,unbanlist
+,pause / ,resume <user>
+,followers <user> [n]    track follower changes
+,verifywatch <user>      alert when account gets verified
+,history <user> / ,logs
+,stats / ,watchstats / ,ping / ,uptime / ,botinfo / ,help
+```
+
+Owner commands:
+```
+,guildaccess add <serverId> [7d]
+,givepremium add @user [30d]
+,setchannel ban|unban|verify
+,setping @role
+,prefix <char>
+,interval <seconds>
+,setstatus <status|activity>
+,update send <message>
+,mon / ,moff
+```
+
+## 4. Notes for Railway
+
+- **Memory:** Chromium is heavy. Use a plan with at least **512 MB** RAM. The bot runs only one browser at a time (a lock queue), blocks images/fonts to save memory, and closes the browser after every check.
+- **Crash safety:** unhandled rejections / uncaught exceptions are logged instead of killing the process; Discord and Puppeteer calls are wrapped, failed checks are retried and skipped instead of crashing.
+- **Data storage:** with `MONGODB_URI` set, MongoDB is used. Without it (or if MongoDB is unreachable) the bot automatically falls back to `/app/data/db.json`. Without a Railway Volume that file is reset on redeploy.
+- **Healthcheck:** if Railway exposes a port (`PORT` variable), the bot answers `200 ok` on it automatically.
+- **First run:** after invite, run `,guildaccess add <serverId>` from an owner account so the server is allowed to use commands.
+
+## Local run (Windows / Linux)
+
+```bash
+npm install
+npm run build        # downloads Chrome for Puppeteer (not needed on Railway/Docker)
+npm start
+```

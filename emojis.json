@@ -1,0 +1,27 @@
+{
+  "status": {
+    "online": "🟢",
+    "idle": "🌙",
+    "dnd": "🔴",
+    "offline": "⚫"
+  },
+  "activity": {
+    "playing": "🎮",
+    "streaming": "📡",
+    "listening": "🎧",
+    "watching": "📺",
+    "custom": "💬",
+    "competing": "🏆"
+  },
+  "platform": {
+    "desktop": "💻",
+    "mobile": "📱",
+    "web": "🌐"
+  },
+  "ui": {
+    "success": "✅",
+    "error": "❌",
+    "loading": "⏳",
+    "warn": "⚠️"
+  }
+}
