@@ -136,3 +136,22 @@ Add **one** of these variables:
 - `IG_PROXY` — `http://user:pass@host:port`
 
 Then run `,diag zuck` in Discord: you should see `Verdict: Active` and `Canary check: healthy`.
+
+
+## 9. What's new in 2.0.6 (checks work without a login cookie)
+
+**Why you still saw `Instagram blocked the check`:** 2.0.5 stopped the false ban alerts, but from Railway's IP the normal profile page (`instagram.com/<user>/`) and the JSON API are both behind Instagram's login wall. So every check came back **blocked** — `,unbanwatch` refused with *"Instagram blocked the check"* and no watch could be created.
+
+**The fix — the embed page:** Instagram's embed view (`instagram.com/<user>/embed/`) is meant to be shown on third-party websites, so it is served **without login**, from datacenter IPs too. It renders a real verdict:
+
+- live account -> header with followers / posts count + avatar
+- banned or deleted -> *"The link to this profile may be broken, or the profile may have been removed."*
+
+The bot now tries the normal profile page first, and whenever that comes back blocked/unclear it automatically falls back to the embed page. `IG_SESSIONID` and `IG_PROXY` are now **optional** — you can leave them out and checks still work.
+
+**What it looks like now** (` ,diag zuck `):
+- `Verdict: Active`
+- `Evidence: embed:embed_profile`
+- `Canary check: healthy`
+
+And `,unbanwatch <user>` works: if the account is really gone it sets up the recovery watch (ban verdict still needs 2 checks + canary healthy, so no fake alerts).

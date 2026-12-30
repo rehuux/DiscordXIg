@@ -136,7 +136,13 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 //   4. A ban is only announced after CONFIRM_COUNT consecutive "gone" verdicts
 //      (each separated by at least CONFIRM_GAP_MS).
 //
-// Optional env vars that make the checker actually work from Railway:
+//   The anonymous embed page (instagram.com/<user>/embed/) is the way out:
+//   it is served without login even from datacenter IPs, and shows either the
+//   profile header (live) or "link may be broken / profile may have been
+//   removed" (banned / deleted). probeEmbed() below uses it whenever the
+//   normal profile page comes back blocked.
+//
+// Optional env vars (no longer required):
 //   IG_SESSIONID  – cookie of a (throwaway) Instagram account; enables the
 //                   profile JSON endpoint and the real profile page.
 //   IG_PROXY      – http://user:pass@host:port residential proxy to use.
@@ -256,6 +262,100 @@ async function newIgPage(browser) {
   });
 
   return page;
+}
+
+// ─── Anonymous embed page ────────────────────────────────────────────────────
+// Instagram's normal profile URL (/<user>/) and the JSON endpoint both fall
+// behind a login wall from datacenter IPs (Railway, VPS, cloud) — every
+// account looks "blocked" there even when it is completely fine.
+//
+// The embed page (/<user>/embed/) is meant to be shown on third-party sites,
+// so Instagram serves it WITHOUT login, from datacenter IPs too. It renders:
+//   · live account  -> header with "<n> followers · <n> posts" + avatar
+//   · banned / deleted -> "The link to this profile may be broken, or the
+//                         profile may have been removed."
+// That gives us a real verdict with no session cookie and no proxy.
+async function probeEmbed(page, username) {
+  let status = 0;
+  try {
+    const resp = await page.goto(`https://www.instagram.com/${encodeURIComponent(username)}/embed/`, {
+      waitUntil: 'domcontentloaded',
+      timeout: 60000
+    });
+    status = resp ? resp.status() : 0;
+  } catch (e) {
+    console.warn(`[embed] ${username} navigation warn:`, e.message);
+  }
+
+  // Wait until the embed actually rendered a verdict line
+  await page.waitForFunction(() => {
+    const t = document.body ? document.body.innerText : '';
+    return t.length > 20 && /followers?|following|posts?|may be broken|may have been removed|isn'?t available|Sorry, this page|account is private/i.test(t);
+  }, { timeout: 20000 }).catch(() => {});
+  await sleep(1000);
+
+  const d = await page.evaluate(() => {
+    const text = document.body && document.body.innerText ? document.body.innerText.slice(0, 3000) : '';
+    const html = document.documentElement ? document.documentElement.innerHTML : '';
+    // Instagram stores the profile JSON inside a script tag with escaped quotes
+    const clean = html.replace(/\\"/g, '"');
+    const avatarImg = document.querySelector('img[alt*="profile picture" i]');
+    const img = avatarImg || document.querySelector('img[src*="scontent"]') || document.querySelector('img[src^="http"]');
+    // Avatar URL is also inside the page JSON (image requests are blocked, so
+    // the avatar <img> may not exist in the DOM)
+    let jsonPic = '';
+    const pm = clean.match(/"profile_pic_url"\s*:\s*"((?:[^"\\]|\\.)*)"/);
+    if (pm) { try { jsonPic = JSON.parse('"' + pm[1] + '"').replace(/\\\//g, '/'); } catch (_) {} }
+    const cnt = (re) => { const m = clean.match(re); return m ? m[1] : null; };
+    const bioMatch = clean.match(/"biography"\s*:\s*"((?:[^"\\]|\\.)*)"/);
+    let bio = '';
+    if (bioMatch) { try { bio = JSON.parse('"' + bioMatch[1] + '"'); } catch (_) {} }
+    // Text fallback: "17.6M followers" / "452 posts"
+    const tf = text.match(/([\d.,]+\s*[KMB]?)\s*followers?/i);
+    const tp = text.match(/([\d.,]+\s*[KMB]?)\s*posts?/i);
+    return {
+      text,
+      url: location.href,
+      pic: (avatarImg && avatarImg.getAttribute('src')) || jsonPic || (img ? (img.getAttribute('src') || '') : ''),
+      bio,
+      verified: /"is_verified"\s*:\s*true/.test(clean) || /"verified"\s*:\s*true/.test(clean),
+      followers: cnt(/"edge_followed_by"\s*:\s*\{\s*"count"\s*:\s*(\d+)/) || (tf ? tf[1].replace(/\s+/g, '') : null),
+      following: cnt(/"edge_follow"\s*:\s*\{\s*"count"\s*:\s*(\d+)/),
+      posts: cnt(/"edge_owner_to_timeline_media"\s*:\s*\{\s*"count"\s*:\s*(\d+)/) || (tp ? tp[1].replace(/\s+/g, '') : null)
+    };
+  }).catch(() => null);
+
+  if (!d) return { state: 'unknown', evidence: 'embed_eval_failed', status };
+
+  const t = d.text || '';
+  const removed = /may be broken|may have been removed|page isn'?t available|Sorry, this page/i.test(t);
+  const priv    = /this account is private|account is private/i.test(t);
+  const statsText = /[\d.,]+\s*[KMB]?\s*(followers?|posts?|following)/i.test(t);
+
+  let state = 'unknown';
+  let evidence = 'embed_no_signal';
+
+  if (removed) {
+    state = 'gone';
+    evidence = 'embed_removed';
+  } else if (statsText || priv || d.followers !== null) {
+    state = 'active';
+    evidence = d.followers !== null ? 'embed_profile' : 'embed_text';
+  }
+
+  console.log(`[embed] ${username}: ${state} (${evidence}) http=${status} f=${d.followers ?? '-'} p=${d.posts ?? '-'}`);
+
+  return {
+    state,
+    evidence,
+    status,
+    followers: d.followers,
+    following: d.following,
+    posts: d.posts,
+    pic: d.pic,
+    bio: d.bio,
+    verified: d.verified
+  };
 }
 
 // One probe -> { state: 'active' | 'gone' | 'blocked' | 'unknown', evidence, ...stats }
@@ -467,6 +567,24 @@ async function probeOnce(browser, username) {
     } else {
       state = 'unknown';
       evidence = 'no_signal';
+    }
+
+    // Normal profile page is login-walled from datacenter IPs -> ask the
+    // anonymous embed page, which does give a real verdict (see probeEmbed).
+    if (state === 'blocked' || state === 'unknown') {
+      const emb = await probeEmbed(page, username).catch(() => null);
+      if (emb && emb.state !== 'unknown') {
+        state = emb.state;
+        evidence = `embed:${emb.evidence}`;
+        if (emb.followers !== null && emb.followers !== undefined) followers = toInt(emb.followers);
+        if (emb.following !== null && emb.following !== undefined) following = toInt(emb.following);
+        if (emb.posts !== null && emb.posts !== undefined)         posts     = toInt(emb.posts);
+        if (emb.pic && !data.ogImg) data.ogImg = emb.pic;
+        if (emb.bio && !bio) bio = emb.bio;
+        if (emb.verified) data.verified = true;
+      } else if (emb) {
+        evidence = `embed:${emb.evidence}`;
+      }
     }
 
     console.log(`[probe] ${username}: state=${state} (${evidence}) http=${httpStatus} api=${api ? api.status + (api.isJson ? '/json' : '/html') : 'n/a'} f=${followers} fo=${following} p=${posts}`);
@@ -1409,7 +1527,7 @@ async function handleMessage(message) {
     const info    = await check(username, { fastConfirm: true });
     await loading.delete().catch(() => {});
 
-    if (!info) return message.channel.send({ embeds: [new EmbedBuilder().setTitle('❌ Error').setDescription(`Could not verify **@${username}** — Instagram blocked this check (normal from datacenter IPs). Run \`,diag ${username}\`. Once IG_SESSIONID or IG_PROXY is set, checks work reliably.`).setColor(0xFFFFFF)] });
+    if (!info) return message.channel.send({ embeds: [new EmbedBuilder().setTitle('❌ Error').setDescription(`Could not verify **@${username}** — Instagram did not return a usable answer this time. Run \`,diag ${username}\` and try again in a minute.`).setColor(0xFFFFFF)] });
 
     if (info.banned) {
       return message.channel.send({ embeds: [new EmbedBuilder().setTitle(`${EM.banned} Banned | @${username}`).setDescription('This account is currently banned.').setColor(0xFFFFFF)] });
