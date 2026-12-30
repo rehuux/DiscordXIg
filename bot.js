@@ -74,6 +74,14 @@ const activeWatches = new Map();
 let PREFIX        = ',';
 let checkInterval = parseInt(process.env.CHECK_INTERVAL) || 90000;
 
+// Poll interval + up to 20% random jitter so several watches don't all hit
+// Instagram at the same second (datacenter IPs get rate-limited fast).
+function jitterInterval() {
+  const jitter = Math.min(30000, Math.floor(checkInterval * 0.2));
+  return checkInterval + Math.floor(Math.random() * jitter);
+}
+
+
 const BOT_START     = Date.now();
 const pausedWatches = new Set();
 let   MAINTENANCE   = false; // maintenance mode flag
@@ -108,6 +116,39 @@ function parseNum(str) {
   if (/[Bb]$/.test(str)) return String(Math.round(parseFloat(str) * 1000000000));
   return str.replace(/,/g, '');
 }
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// ─── Detection tuning ─────────────────────────────────────────────────────────
+// Instagram does NOT answer anonymous requests normally from datacenter IPs
+// (Railway / VPS / cloud). It redirects to the login page or replies "404 Page
+// Not Found" — even for accounts that are perfectly alive (e.g. @instagram,
+// @zuck). That "404" is a block, NOT a ban.
+//
+// Rules used below:
+//   1. Only a real JSON answer from Instagram ({"message":"user_not_found"} /
+//      user object with is_active:false) can mark an account as gone.
+//   2. A 404 that is an HTML page, a login redirect, 401/403/429, a timeout, or
+//      an empty body is treated as "blocked" -> no alert, retry later.
+//   3. Before any "banned" verdict, a control account (CANARY_USERNAME) must
+//      still read as active. If the control account also looks gone, the whole
+//      network is blocked and the verdict is discarded.
+//   4. A ban is only announced after CONFIRM_COUNT consecutive "gone" verdicts
+//      (each separated by at least CONFIRM_GAP_MS).
+//
+// Optional env vars that make the checker actually work from Railway:
+//   IG_SESSIONID  – cookie of a (throwaway) Instagram account; enables the
+//                   profile JSON endpoint and the real profile page.
+//   IG_PROXY      – http://user:pass@host:port residential proxy to use.
+const IG_SESSIONID    = (process.env.IG_SESSIONID || '').trim();
+const IG_PROXY        = (process.env.IG_PROXY || '').trim();
+const CANARY_USERNAME = (process.env.CANARY_USERNAME || 'instagram').trim().toLowerCase() || 'instagram';
+const CONFIRM_COUNT   = Math.max(1, parseInt(process.env.BAN_CONFIRM_COUNT, 10) || 2);
+const CONFIRM_GAP_MS  = Math.max(10000, parseInt(process.env.BAN_CONFIRM_GAP_MS, 10) || 45000);
+const CANARY_TTL_MS   = Math.max(60000, parseInt(process.env.CANARY_TTL_MS, 10) || 10 * 60 * 1000);
+const IG_UA           = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
+
+console.log(`[checker] confirm=${CONFIRM_COUNT} verdicts / ${Math.round(CONFIRM_GAP_MS / 1000)}s gap · canary=@${CANARY_USERNAME} · session=${IG_SESSIONID ? 'yes' : 'no'} · proxy=${IG_PROXY ? 'yes' : 'no'}`);
 
 // Only one Chromium at a time — container memory is limited and browsers are heavy
 let browserChain = Promise.resolve();
@@ -164,60 +205,79 @@ function getChromePath() {
   return chromePathCache;
 }
 
-async function checkOnce(username) {
-  return withBrowserLock(() => checkOnceInner(username));
+async function launchBrowser() {
+  const puppeteer = require('puppeteer');
+  return puppeteer.launch({
+    headless: true,
+    executablePath: getChromePath(),
+    protocolTimeout: 120000,
+    args: [
+      '--no-sandbox',
+      '--disable-setuid-sandbox',
+      '--disable-dev-shm-usage',
+      '--disable-gpu',
+      '--disable-software-rasterizer',
+      '--disable-features=IsolateOrigins,site-per-process',
+      '--disable-background-timer-throttling',
+      '--disable-renderer-backgrounding',
+      '--mute-audio',
+      '--hide-scrollbars',
+      '--window-size=1280,800',
+      ...(IG_PROXY ? [`--proxy-server=${IG_PROXY}`, '--ignore-certificate-errors'] : [])
+    ]
+  });
 }
 
-async function checkOnceInner(username) {
-  let browser;
+async function newIgPage(browser) {
+  const page = await browser.newPage();
+  await page.setUserAgent(IG_UA);
+  await page.setViewport({ width: 1280, height: 800 });
+
+  if (IG_SESSIONID) {
+    await page.setCookie({
+      name: 'sessionid',
+      value: IG_SESSIONID,
+      domain: '.instagram.com',
+      path: '/',
+      secure: true,
+      httpOnly: true,
+      sameSite: 'None'
+    }).catch(() => {});
+  }
+
+  // Block heavy resources — keeps memory low; profile pic is fetched via XHR below
+  await page.setRequestInterception(true).catch(() => {});
+  page.on('request', (req) => {
+    try {
+      const type = req.resourceType();
+      if (['image', 'media', 'font', 'stylesheet'].includes(type)) req.abort().catch(() => {});
+      else req.continue().catch(() => {});
+    } catch (_) {}
+  });
+
+  return page;
+}
+
+// One probe -> { state: 'active' | 'gone' | 'blocked' | 'unknown', evidence, ...stats }
+async function probeOnce(browser, username) {
+  let page;
   try {
-    const puppeteer = require('puppeteer');
-    const chromePath = getChromePath();
+    page = await newIgPage(browser);
 
-    browser = await puppeteer.launch({
-      headless: true,
-      executablePath: chromePath,
-      protocolTimeout: 120000,
-      args: [
-        '--no-sandbox',
-        '--disable-setuid-sandbox',
-        '--disable-dev-shm-usage',
-        '--disable-gpu',
-        '--disable-software-rasterizer',
-        '--disable-web-security',
-        '--disable-features=IsolateOrigins,site-per-process',
-        '--disable-background-timer-throttling',
-        '--disable-renderer-backgrounding',
-        '--mute-audio',
-        '--hide-scrollbars',
-        '--window-size=1280,800'
-      ]
-    });
+    let httpStatus = 0;
+    try {
+      const resp = await page.goto(`https://www.instagram.com/${encodeURIComponent(username)}/`, {
+        waitUntil: 'domcontentloaded',
+        timeout: 60000
+      });
+      httpStatus = resp ? resp.status() : 0;
+    } catch (e) {
+      console.warn(`[probe] ${username} navigation warn:`, e.message);
+    }
 
-    const page = await browser.newPage();
-    await page.setUserAgent('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36');
-    await page.setViewport({ width: 1280, height: 800 });
+    await sleep(2500);
 
-    // Block heavy resources — keeps memory low; profile pic is fetched via XHR below
-    await page.setRequestInterception(true).catch(() => {});
-    page.on('request', (req) => {
-      try {
-        const type = req.resourceType();
-        if (['image', 'media', 'font', 'stylesheet'].includes(type)) req.abort().catch(() => {});
-        else req.continue().catch(() => {});
-      } catch (_) {}
-    });
-
-    const resp = await page.goto(`https://www.instagram.com/${username}/`, {
-      waitUntil: 'domcontentloaded',
-      timeout: 60000
-    });
-    const httpStatus = resp ? resp.status() : 0;
-
-    // Wait for meta tags to load
-    await new Promise(r => setTimeout(r, 4000));
-
-    const data = await page.evaluate(() => {
+    const data = await page.evaluate((user) => {
       const contentOf = (sel) => {
         const el = document.querySelector(sel);
         return el ? (el.getAttribute('content') || '') : '';
@@ -241,13 +301,17 @@ async function checkOnceInner(username) {
       } catch (_) {}
       let unavailableHint = false;
       let inactiveFlag = false;
+      let htmlHasProfile = false;
       try {
         unavailableHint = /page isn'?t available|Sorry, this page|link you followed may be broken|page may have been removed/i.test(pageText);
         inactiveFlag = /"is_active"\s*:\s*false|"user_not_found"/.test(html);
+        const esc = String(user).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        htmlHasProfile = new RegExp('"username"\\s*:\\s*"' + esc + '"', 'i').test(html);
       } catch (_) {}
       return {
         unavailableHint,
         inactiveFlag,
+        htmlHasProfile,
         ogDesc: contentOf('meta[property="og:description"]'),
         metaDesc: contentOf('meta[name="description"]'),
         ogImg: contentOf('meta[property="og:image"]'),
@@ -261,7 +325,9 @@ async function checkOnceInner(username) {
           posts: countFrom(/"edge_owner_to_timeline_media"\s*:\s*\{\s*"count"\s*:\s*(\d+)/) || countFrom(/"media_count"\s*:\s*(\d+)/)
         }
       };
-    });
+    }, username).catch(() => null);
+
+    if (!data) return { state: 'blocked', evidence: 'page_eval_failed', httpStatus, banned: false };
 
     const raw = data.ogDesc || data.metaDesc || '';
     console.log(`[check] ${username} description:`, raw.substring(0, 100));
@@ -275,7 +341,7 @@ async function checkOnceInner(username) {
       return {
         followers: fMatch  ? parseNum(fMatch[1].replace(/\s+/g, ''))  : null,
         following: foMatch ? parseNum(foMatch[1].replace(/\s+/g, '')) : null,
-        posts:     pMatch  ? parseNum(pMatch[1].replace(/\s+/g, ''))     : null
+        posts:     pMatch  ? parseNum(pMatch[1].replace(/\s+/g, ''))   : null
       };
     };
 
@@ -306,66 +372,108 @@ async function checkOnceInner(username) {
     const pageUnavailable = /page isn'?t available|Sorry, this page|link you followed may be broken|page may have been removed/i.test(
       (data.pageText || '') + ' ' + (data.ogDesc || '') + ' ' + (data.metaDesc || '')
     ) || !!data.unavailableHint;
-    const flagInactive = !!data.inactiveFlag || httpStatus === 404;
+    const hasPositiveStats = (followers || 0) > 0 || (following || 0) > 0 || (posts || 0) > 0;
+    const hasAnyCounters   = followers !== null || following !== null || posts !== null;
 
-    // Verify suspicious pages (login wall, missing/zero counters, "not available")
-    // against Instagram's own profile JSON. A banned account returns 404 /
-    // user_not_found (-> gone); a live account with 0 counters still returns a user.
-    const suspicious =
-      onLoginWall || pageUnavailable || flagInactive ||
-      followers === null || following === null || posts === null ||
-      (followers === 0 && following === 0);
+    // Ask the profile JSON endpoint whenever the page looks incomplete
+    const suspicious = onLoginWall || pageUnavailable || !!data.inactiveFlag || !hasAnyCounters || !hasPositiveStats;
 
-    let apiState = null; // 'gone' | 'exists'
+    let api = null;
     if (suspicious) {
-      const apiRes = await page.evaluate(async (user) => {
+      api = await page.evaluate(async (user) => {
         try {
           const r = await fetch(`https://www.instagram.com/api/v1/users/web_profile_info/?username=${encodeURIComponent(user)}`, {
-            headers: { 'x-ig-app-id': '936619743392459', 'x-requested-with': 'XMLHttpRequest' },
+            headers: {
+              'x-ig-app-id': '936619743392459',
+              'x-requested-with': 'XMLHttpRequest',
+              'accept': '*/*'
+            },
             credentials: 'include'
           });
-          let j = null;
-          try { j = await r.json(); } catch (_) {}
-          const u = j && j.data && j.data.user;
-          if (r.status === 404 || (j && /user_not_found/i.test(String(j.message || '')))) return { gone: true };
-          if (u && u.is_active === false) return { gone: true };
-          if (!u) return { gone: false, user: null, status: r.status };
+          const ct = (r.headers.get('content-type') || '').toLowerCase();
+          const text = await r.text();
+          let json = null;
+          try { json = JSON.parse(text); } catch (_) {}
+          const isJson = ct.includes('json') || json !== null;
+          const msg = json ? String(json.message || '') : '';
+          const u = (json && json.data && json.data.user) || null;
           return {
-            gone: false,
             status: r.status,
-            user: {
+            isJson,
+            contentType: ct,
+            message: msg,
+            requireLogin: !!(json && (json.require_login === true || /login_required/i.test(msg) || /checkpoint/i.test(String(json.error_type || '')))),
+            userNotFound: /user_not_found/i.test(msg) || !!(json && json.status === 'fail' && /not.?found/i.test(msg)),
+            userInactive: !!(u && u.is_active === false),
+            user: u ? {
               followers: u.edge_followed_by ? u.edge_followed_by.count : (u.follower_count ?? null),
               following: u.edge_follow ? u.edge_follow.count : (u.following_count ?? null),
               posts: u.edge_owner_to_timeline_media ? u.edge_owner_to_timeline_media.count : (u.media_count ?? null),
               pic: u.profile_pic_url_hd || u.profile_pic_url || '',
               bio: u.biography || '',
               verified: !!u.is_verified
-            }
+            } : null
           };
-        } catch (_) {
-          return null;
+        } catch (e) {
+          return { error: String((e && e.message) || e) };
         }
       }, username).catch(() => null);
-
-      if (apiRes && apiRes.gone) {
-        apiState = 'gone';
-      } else if (apiRes && apiRes.user) {
-        apiState = 'exists';
-        const u = apiRes.user;
-        if (followers === null && u.followers != null) followers = toInt(u.followers);
-        if (following === null && u.following != null) following = toInt(u.following);
-        if (posts === null && u.posts != null)         posts     = toInt(u.posts);
-        if (!data.ogImg && u.pic) data.ogImg = u.pic;
-        if (!bio && u.bio) bio = u.bio;
-        if (u.verified) data.verified = true;
-      }
     }
 
-    console.log(`[check] ${username} parsed: followers=${followers}, following=${following}, posts=${posts}, api=${apiState}, unavailable=${pageUnavailable}, status=${httpStatus}`);
+    let state = 'unknown';
+    let evidence = '';
 
-    // Fetch real profile pic using browser's XHR (uses browser session/cookies)
+    if (api && api.user) {
+      // Real JSON answer with a user object -> account is alive.
+      state = 'active';
+      evidence = 'api_user';
+      const u = api.user;
+      if (u.followers != null) followers = toInt(u.followers);
+      if (u.following != null) following = toInt(u.following);
+      if (u.posts != null)     posts     = toInt(u.posts);
+      if (!data.ogImg && u.pic) data.ogImg = u.pic;
+      if (!bio && u.bio) bio = u.bio;
+      if (u.verified) data.verified = true;
+    } else if (api && api.userInactive) {
+      // Real JSON says the account is deactivated / disabled.
+      state = 'gone';
+      evidence = 'api_inactive';
+    } else if (hasPositiveStats) {
+      // Page itself carries follower counters -> definitely alive.
+      state = 'active';
+      evidence = 'page_stats';
+    } else if (api && api.isJson && !api.requireLogin && (api.userNotFound || api.status === 404)) {
+      // Real JSON "user_not_found" (only possible with a session cookie / proxy).
+      state = 'gone';
+      evidence = 'api_user_not_found';
+    } else if (api && api.isJson && api.requireLogin) {
+      state = 'blocked';
+      evidence = 'api_login_required';
+    } else if (onLoginWall) {
+      // Instagram redirected us to the login page -> blocked, not banned.
+      state = 'blocked';
+      evidence = 'login_wall';
+    } else if (pageUnavailable) {
+      // Could be a real ban OR an anti-bot 404 — only the JSON answer above can
+      // tell the difference, and we don't have one. Never alert on this alone.
+      state = 'blocked';
+      evidence = 'page_unavailable';
+    } else if (!api || api.error || !api.isJson) {
+      state = 'blocked';
+      evidence = api ? `api_http_${api.status}_not_json` : 'no_api_reply';
+    } else if (data.htmlHasProfile) {
+      state = 'active';
+      evidence = 'page_html';
+    } else {
+      state = 'unknown';
+      evidence = 'no_signal';
+    }
+
+    console.log(`[probe] ${username}: state=${state} (${evidence}) http=${httpStatus} api=${api ? api.status + (api.isJson ? '/json' : '/html') : 'n/a'} f=${followers} fo=${following} p=${posts}`);
+
+    // Profile pic via the browser session (only useful when the account is alive)
     let profilePic = null;
-    if (data.ogImg) {
+    if (state === 'active' && data.ogImg) {
       try {
         const b64 = await page.evaluate(async (url) => {
           return new Promise((resolve) => {
@@ -398,43 +506,145 @@ async function checkOnceInner(username) {
       }
     }
 
-    await browser.close();
-    browser = null;
-
-    const hasPositiveStats = (followers || 0) > 0 || (following || 0) > 0;
-
-    if (apiState === 'gone') {
-      // Confirmed by Instagram: account is gone / banned.
-      return { banned: true, followers: null, following: null, posts: null, profilePic: null, bio: '', isVerified: false };
-    }
-
-    if (apiState === null && !hasPositiveStats && !pageUnavailable && !flagInactive && onLoginWall) {
-      // Login wall with no counters — treat as a fetch problem, not a ban.
-      console.log(`[check] ${username} blocked by login wall, retrying later`);
-      return null;
-    }
-
-    const banned = !hasPositiveStats && (pageUnavailable || flagInactive);
-
-    return { banned, followers, following, posts, profilePic, bio, isVerified: !!data.verified };
-
+    return {
+      state,
+      evidence,
+      banned: state === 'gone',
+      followers,
+      following,
+      posts,
+      profilePic,
+      bio,
+      isVerified: !!data.verified,
+      httpStatus,
+      apiStatus: api ? api.status : null,
+      apiIsJson: api ? !!api.isJson : false
+    };
   } catch (err) {
-    console.error(`[check] Puppeteer error for ${username}:`, err.message);
-    if (browser) await browser.close().catch(() => {});
+    console.error(`[probe] ${username} failed:`, err.message);
     return null;
+  } finally {
+    if (page) await page.close().catch(() => {});
   }
 }
 
-// Retry wrapper
-async function check(username, retries = 2) {
+// ─── Canary: is Instagram answering us normally right now? ───────────────────
+let canaryCache = { ok: false, at: 0, evidence: 'not_checked' };
+
+async function canaryHealthy(browser, force = false) {
+  if (!force && Date.now() - canaryCache.at < CANARY_TTL_MS) return canaryCache.ok;
+
+  const r = await probeOnce(browser, CANARY_USERNAME).catch(() => null);
+  const ok = !!(r && r.state === 'active');
+  canaryCache = {
+    ok,
+    at: Date.now(),
+    evidence: r ? `${r.state} (${r.evidence})` : 'probe_failed'
+  };
+
+  if (ok) {
+    console.log(`[canary] @${CANARY_USERNAME} -> active — checker is healthy`);
+  } else {
+    console.warn(`[canary] @${CANARY_USERNAME} -> ${canaryCache.evidence} — Instagram is blocking this server, ban alerts paused`);
+  }
+  return ok;
+}
+
+// ─── Single check (with browser lock + canary guard) ─────────────────────────
+async function checkOnce(username) {
+  return withBrowserLock(async () => {
+    let browser;
+    try {
+      browser = await launchBrowser();
+      const r = await probeOnce(browser, username);
+      if (!r) return null;
+
+      if (r.state === 'gone') {
+        const ok = await canaryHealthy(browser);
+        if (!ok) {
+          return {
+            ...r,
+            state: 'blocked',
+            evidence: `canary_failed(${r.evidence})`,
+            banned: false
+          };
+        }
+      }
+      return r;
+    } catch (err) {
+      console.error(`[check] Puppeteer error for ${username}:`, err.message);
+      return null;
+    } finally {
+      if (browser) await browser.close().catch(() => {});
+    }
+  });
+}
+
+// ─── Confirmation state: never alert on a single "gone" verdict ──────────────
+const goneStrikes = new Map(); // username -> { count, lastAt }
+
+async function check(username, opts = {}) {
+  const retries     = opts.retries || 2;
+  const fastConfirm = !!opts.fastConfirm;
+
+  let r = null;
   for (let i = 0; i < retries; i++) {
-    const result = await checkOnce(username);
-    if (result !== null) return result;
-    if (i < retries - 1) await new Promise(r => setTimeout(r, 3000));
+    r = await checkOnce(username);
+    if (r && r.state !== 'unknown') break;
+    if (i < retries - 1) await sleep(2500);
   }
-  return null;
+
+  if (!r || r.state === 'unknown' || r.state === 'blocked') return null;
+
+  if (r.state === 'active') {
+    goneStrikes.delete(username);
+    return { ...r, banned: false, pending: false, strikes: 0 };
+  }
+
+  // state === 'gone'
+  const now  = Date.now();
+  const prev = goneStrikes.get(username);
+  let count  = prev ? prev.count : 0;
+
+  if (fastConfirm) {
+    // Commands (`,watch`, `,status`, `,check`…) ask twice in the same call so
+    // the user gets a straight answer instead of a pending one.
+    await sleep(3500);
+    const again = await checkOnce(username);
+    if (again && again.state === 'active') {
+      goneStrikes.delete(username);
+      return { ...again, banned: false, pending: false, strikes: 0 };
+    }
+    if (again && again.state === 'gone') count = CONFIRM_COUNT;
+  } else if (!prev || now - prev.lastAt >= CONFIRM_GAP_MS) {
+    count = Math.min(count + 1, CONFIRM_COUNT);
+  }
+
+  goneStrikes.set(username, { count, lastAt: now });
+
+  const confirmed = count >= CONFIRM_COUNT;
+  console.log(`[confirm] ${username}: gone verdict ${count}/${CONFIRM_COUNT}${confirmed ? ' -> CONFIRMED banned' : ' (waiting for next check)'}`);
+
+  return { ...r, banned: confirmed, pending: !confirmed, strikes: count };
 }
 
+// ─── Diagnostic probe (for ,diag) ────────────────────────────────────────────
+async function diagProbe(username) {
+  return withBrowserLock(async () => {
+    let browser;
+    try {
+      browser = await launchBrowser();
+      const r = await probeOnce(browser, username);
+      let canary = null;
+      if (r && r.state === 'gone') canary = await canaryHealthy(browser, true);
+      return { result: r, canary };
+    } catch (e) {
+      return { error: e.message };
+    } finally {
+      if (browser) await browser.close().catch(() => {});
+    }
+  });
+}
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 function formatTimestamp(date) {
   return `<t:${Math.floor(date.getTime() / 1000)}:f>`;
@@ -624,8 +834,9 @@ async function runReady() {
           const a = await db.getAccount(username);
           if (a && a.failCount >= 5) { clearInterval(intv); activeWatches.delete(`ban_${username}`); }
         }
-      }, checkInterval);
+      }, jitterInterval());
       activeWatches.set(`ban_${username}`, intv);
+      await sleep(2500 + Math.floor(Math.random() * 2500));
     } else {
       let sent = false;
       const intv = setInterval(async () => {
@@ -633,7 +844,7 @@ async function runReady() {
           if (pausedWatches.has(`unban_${username}`)) return;
           const infoa = await check(username);
           if (!infoa) return; // network error � skip this tick
-          if (!infoa.banned && !sent) {
+          if (!infoa.banned && !infoa.pending && !sent) {
             sent = true; clearInterval(intv); activeWatches.delete(`unban_${username}`);
             if (infoa.followers) await db.updateFollowers(username, infoa.followers);
             await db.removeAccount(username); await db.logEvent(username, 'recovered');
@@ -646,8 +857,9 @@ async function runReady() {
           const a = await db.getAccount(username);
           if (a && a.failCount >= 5) { clearInterval(intv); activeWatches.delete(`unban_${username}`); }
         }
-      }, checkInterval);
+      }, jitterInterval());
       activeWatches.set(`unban_${username}`, intv);
+      await sleep(2500 + Math.floor(Math.random() * 2500));
     }
   }
 
@@ -672,7 +884,7 @@ async function runReady() {
         } catch (_) {}
       }
     } catch (_) {}
-  }, checkInterval);
+  }, jitterInterval());
 
   // ── Verify tracking interval ────────────────────────────────────────────────
   setInterval(async () => {
@@ -716,7 +928,7 @@ async function runReady() {
         } catch (_) {}
       }
     } catch (_) {}
-  }, checkInterval);
+  }, jitterInterval());
 }
 
 // ─── Message Handler ──────────────────────────────────────────────────────────
@@ -915,7 +1127,7 @@ async function handleMessage(message) {
   else if (command === 'interval') {
     if (!allowedUserIds.includes(message.author.id)) return message.channel.send({ embeds: [new EmbedBuilder().setTitle('❌ Access Denied').setDescription('No permission.').setColor(0xFFFFFF)] });
     const secs = parseInt(rest[0]);
-    if (!secs || secs < 30) return message.channel.send({ embeds: [new EmbedBuilder().setTitle('❌ Invalid').setDescription('Minimum 30 seconds.\nUsage: `,interval <seconds>`').setColor(0xFFFFFF)] });
+    if (!secs || secs < 60) return message.channel.send({ embeds: [new EmbedBuilder().setTitle('❌ Invalid').setDescription('Minimum 60 seconds.\nUsage: `,interval <seconds>`').setColor(0xFFFFFF)] });
     checkInterval = secs * 1000;
     return message.channel.send({ embeds: [new EmbedBuilder().setTitle('✅ Interval Updated').setDescription(`Check interval: **${secs}s**\n⚠️ Applies to new watches only.`).setColor(0xFFFFFF)] });
   }
@@ -931,11 +1143,11 @@ async function handleMessage(message) {
     }
 
     const checking = await message.channel.send({ embeds: [new EmbedBuilder().setDescription(`${EM.load} Checking **@${username}**...`).setColor(0xFFFFFF)] });
-    const info      = await check(username);
+    const info      = await check(username, { fastConfirm: true });
     const startTime = Date.now();
     await checking.delete().catch(() => {});
 
-    if (!info) return message.channel.send({ embeds: [new EmbedBuilder().setTitle('❌ Error').setDescription(`Could not fetch **@${username}**. Instagram may be blocking requests. Try again.`).setColor(0xFFFFFF)] });
+    if (!info) return message.channel.send({ embeds: [new EmbedBuilder().setTitle('❌ Error').setDescription(`Could not verify **@${username}** — Instagram blocked this check. Run \`,diag ${username}\` to see why.`).setColor(0xFFFFFF)] });
 
     if (!info.banned) {
       await db.addAccount(username, message.channel.id, 'active', info.followers, message.guild?.id);
@@ -963,7 +1175,7 @@ async function handleMessage(message) {
           const acc = await db.getAccount(username);
           if (acc && acc.failCount >= 5) { clearInterval(intv); activeWatches.delete(`ban_${username}`); }
         }
-      }, checkInterval);
+      }, jitterInterval());
       activeWatches.set(`ban_${username}`, intv);
 
     } else {
@@ -981,7 +1193,7 @@ async function handleMessage(message) {
         try {
           const infoa = await check(username);
           if (!infoa) return; // network error � skip this tick
-          if (!infoa.banned && !sent) {
+          if (!infoa.banned && !infoa.pending && !sent) {
             sent = true; clearInterval(intv); activeWatches.delete(`unban_${username}`);
             if (infoa.followers) await db.updateFollowers(username, infoa.followers);
             await db.removeAccount(username);
@@ -994,7 +1206,7 @@ async function handleMessage(message) {
           const acc = await db.getAccount(username);
           if (acc && acc.failCount >= 5) { clearInterval(intv); activeWatches.delete(`unban_${username}`); }
         }
-      }, checkInterval);
+      }, jitterInterval());
       activeWatches.set(`unban_${username}`, intv);
     }
   }
@@ -1006,11 +1218,11 @@ async function handleMessage(message) {
     if (activeWatches.has(`ban_${username}`)) return message.channel.send({ embeds: [new EmbedBuilder().setTitle('👀 Already Watching').setDescription(`**@${username}** already on ban list.`).setColor(0xFFFFFF)] });
 
     const checking = await message.channel.send({ embeds: [new EmbedBuilder().setDescription(`${EM.load} Checking **@${username}**...`).setColor(0xFFFFFF)] });
-    const info      = await check(username);
+    const info      = await check(username, { fastConfirm: true });
     const startTime = Date.now();
     await checking.delete().catch(() => {});
 
-    if (!info) return message.channel.send({ embeds: [new EmbedBuilder().setTitle('❌ Error').setDescription(`Could not fetch **@${username}**. Try again.`).setColor(0xFFFFFF)] });
+    if (!info) return message.channel.send({ embeds: [new EmbedBuilder().setTitle('❌ Could not verify').setDescription(`Instagram blocked the check for **@${username}** (or the request timed out). Run \`,diag ${username}\` for details.`).setColor(0xFFFFFF)] });
 
     if (info.banned) return message.channel.send({ embeds: [new EmbedBuilder().setTitle('❌ Already Banned').setDescription(`Use \`${PREFIX}unbanwatch ${username}\` instead.`).setColor(0xFFFFFF)] });
 
@@ -1039,7 +1251,7 @@ async function handleMessage(message) {
         const acc = await db.getAccount(username);
         if (acc && acc.failCount >= 5) { clearInterval(intv); activeWatches.delete(`ban_${username}`); }
       }
-    }, checkInterval);
+    }, jitterInterval());
     activeWatches.set(`ban_${username}`, intv);
   }
 
@@ -1050,13 +1262,14 @@ async function handleMessage(message) {
     if (activeWatches.has(`unban_${username}`)) return message.channel.send({ embeds: [new EmbedBuilder().setTitle('👀 Already Watching').setDescription(`**@${username}** already on unban list.`).setColor(0xFFFFFF)] });
 
     const checking = await message.channel.send({ embeds: [new EmbedBuilder().setDescription(`${EM.load} Checking **@${username}**...`).setColor(0xFFFFFF)] });
-    const info      = await check(username);
+    const info      = await check(username, { fastConfirm: true });
     const startTime = Date.now();
     await checking.delete().catch(() => {});
 
-    if (!info) return message.channel.send({ embeds: [new EmbedBuilder().setTitle('❌ Error').setDescription(`Could not fetch **@${username}**. Try again.`).setColor(0xFFFFFF)] });
+    if (!info) return message.channel.send({ embeds: [new EmbedBuilder().setTitle('❌ Could not verify').setDescription(`Instagram blocked the check for **@${username}** (or the request timed out). Run \`,diag ${username}\` for details.`).setColor(0xFFFFFF)] });
 
     if (!info.banned) return message.channel.send({ embeds: [new EmbedBuilder().setTitle('❌ Not Banned').setDescription(`Use \`${PREFIX}banwatch ${username}\` instead.`).setColor(0xFFFFFF)] });
+    if (info.pending) return message.channel.send({ embeds: [new EmbedBuilder().setTitle('⏳ Unconfirmed').setDescription(`**@${username}** gave a ban signal, but the second check was blocked by Instagram so it is not confirmed yet. Use \`${PREFIX}banwatch ${username}\` to keep watching, or run \`${PREFIX}diag ${username}\`.`).setColor(0xFFFFFF)] });
 
     await db.addAccount(username, message.channel.id, 'banned', null, message.guild?.id);
     await message.channel.send({ embeds: [
@@ -1072,7 +1285,7 @@ async function handleMessage(message) {
       try {
         const infoa = await check(username);
         if (!infoa) return; // network error � skip this tick
-        if (!infoa.banned && !sent) {
+        if (!infoa.banned && !infoa.pending && !sent) {
           sent = true; clearInterval(intv); activeWatches.delete(`unban_${username}`);
           if (infoa.followers) await db.updateFollowers(username, infoa.followers);
           await db.removeAccount(username);
@@ -1085,7 +1298,7 @@ async function handleMessage(message) {
         const acc = await db.getAccount(username);
         if (acc && acc.failCount >= 5) { clearInterval(intv); activeWatches.delete(`unban_${username}`); }
       }
-    }, checkInterval);
+    }, jitterInterval());
     activeWatches.set(`unban_${username}`, intv);
   }
 
@@ -1166,10 +1379,10 @@ async function handleMessage(message) {
     if (!username) return message.channel.send({ embeds: [new EmbedBuilder().setTitle('❌ Missing Username').setDescription(`Usage: \`${PREFIX}status <username>\``).setColor(0xFFFFFF)] });
 
     const checking = await message.channel.send({ embeds: [new EmbedBuilder().setDescription(`${EM.load} Checking **@${username}**...`).setColor(0xFFFFFF)] });
-    const info = await check(username);
+    const info = await check(username, { fastConfirm: true });
     await checking.delete().catch(() => {});
 
-    if (!info) return message.channel.send({ embeds: [new EmbedBuilder().setTitle('❌ Error').setDescription(`Could not fetch **@${username}**. Try again.`).setColor(0xFFFFFF)] });
+    if (!info) return message.channel.send({ embeds: [new EmbedBuilder().setTitle('❌ Could not verify').setDescription(`Instagram blocked the check for **@${username}** (or the request timed out). Run \`,diag ${username}\` for details.`).setColor(0xFFFFFF)] });
 
     const acc = await db.getAccount(username);
     const watching = activeWatches.has(`ban_${username}`) || activeWatches.has(`unban_${username}`);
@@ -1178,7 +1391,7 @@ async function handleMessage(message) {
       new EmbedBuilder()
         .setTitle(`📊 Status | @${username}`)
         .setDescription(
-          `**Status:** ${info.banned ? ' Banned' : ' Active'}\n` +
+          `**Status:** ${info.banned ? '🔴 Banned' : (info.pending ? '⏳ Unconfirmed' : '🟢 Active')}\n` +
           `**Followers:** ${fmtNum(info.followers)} · **Following:** ${fmtNum(info.following)} · **Posts:** ${fmtNum(info.posts)}\n` +
           `**Watching:** ${watching ? '✅ Yes' : '❌ No'}` +
           (acc ? `\n**Since:** ${formatTimestamp(new Date(acc.startTime))}` : '')
@@ -1193,10 +1406,10 @@ async function handleMessage(message) {
     if (!username) return message.channel.send({ embeds: [new EmbedBuilder().setTitle('❌ Missing Username').setDescription(`Usage: \`${PREFIX}check <username>\``).setColor(0xFFFFFF)] });
 
     const loading = await message.channel.send({ embeds: [new EmbedBuilder().setDescription(`${EM.load} Fetching **@${username}**...`).setColor(0xFFFFFF)] });
-    const info    = await check(username);
+    const info    = await check(username, { fastConfirm: true });
     await loading.delete().catch(() => {});
 
-    if (!info) return message.channel.send({ embeds: [new EmbedBuilder().setTitle('❌ Error').setDescription(`Could not fetch **@${username}**. Instagram may be blocking. Try again.`).setColor(0xFFFFFF)] });
+    if (!info) return message.channel.send({ embeds: [new EmbedBuilder().setTitle('❌ Error').setDescription(`Could not verify **@${username}** — Instagram blocked this check (normal from datacenter IPs). Run \`,diag ${username}\`. Once IG_SESSIONID or IG_PROXY is set, checks work reliably.`).setColor(0xFFFFFF)] });
 
     if (info.banned) {
       return message.channel.send({ embeds: [new EmbedBuilder().setTitle(`${EM.banned} Banned | @${username}`).setDescription('This account is currently banned.').setColor(0xFFFFFF)] });
@@ -1211,6 +1424,32 @@ async function handleMessage(message) {
       const embed = new EmbedBuilder().setColor(0xFFFFFF).setImage(`attachment://${username}.png`);
       return message.channel.send({ embeds: [embed], files: [att] });
     }
+  }
+
+  // ── diag — show exactly what Instagram answered (used to verify the checker) ──
+  else if (command === 'diag') {
+    const username = (rest[0] || CANARY_USERNAME).toLowerCase();
+    const loading  = await message.channel.send({ embeds: [new EmbedBuilder().setDescription(`${EM.load} Probing **@${username}**...`).setColor(0xFFFFFF)] });
+    const out = await diagProbe(username).catch((e) => ({ error: e.message }));
+    await loading.delete().catch(() => {});
+
+    if (out.error || !out.result) {
+      return message.channel.send({ embeds: [new EmbedBuilder().setTitle('❌ Probe failed').setDescription(`\`\`\`${out.error || 'no result'}\`\`\``).setColor(0xFFFFFF)] });
+    }
+
+    const r = out.result;
+    const verdict = { active: 'Active', gone: 'Gone (ban/deleted)', blocked: 'Blocked by Instagram', unknown: 'Unknown' }[r.state] || r.state;
+    const lines = [
+      `**Verdict:** ${verdict}`,
+      `**Evidence:** \`${r.evidence || '-'}\``,
+      `**Page HTTP:** ${r.httpStatus || '-'} · **API HTTP:** ${r.apiStatus ?? '-'}${r.apiIsJson ? ' (JSON)' : ' (not JSON)'}`,
+      `**Stats:** ${fmtNum(r.followers)} / ${fmtNum(r.following)} / ${fmtNum(r.posts)}`,
+      `**Canary check:** ${out.canary === null ? 'not needed' : (out.canary ? 'healthy' : 'FAILED — Instagram is blocking this server')}`,
+      `**Auth:** session cookie: ${IG_SESSIONID ? 'yes' : 'no'} · proxy: ${IG_PROXY ? 'yes' : 'no'}`,
+      `**Confirm rule:** ${CONFIRM_COUNT} gone verdicts, ${Math.round(CONFIRM_GAP_MS / 1000)}s apart`
+    ];
+
+    return message.channel.send({ embeds: [new EmbedBuilder().setTitle(`🔬 Diag | @${username}`).setDescription(lines.join('\n')).setColor(0xFFFFFF)] });
   }
 
   // ── stats ─────────────────────────────────────────────────────────────────────
@@ -1272,7 +1511,7 @@ async function handleMessage(message) {
     if (existing) return message.channel.send({ embeds: [new EmbedBuilder().setTitle('👀 Already Watching').setDescription(`**@${username}** is already on verify watch.`).setColor(0xFFFFFF)] });
 
     const checking = await message.channel.send({ embeds: [new EmbedBuilder().setDescription(`${EM.load} Checking **@${username}**...`).setColor(0xFFFFFF)] });
-    const info = await check(username);
+    const info = await check(username, { fastConfirm: true });
     await checking.delete().catch(() => {});
 
     if (!info) return message.channel.send({ embeds: [new EmbedBuilder().setTitle('❌ Error').setDescription('Could not fetch account. Try again.').setColor(0xFFFFFF)] });
@@ -1342,7 +1581,7 @@ async function handleMessage(message) {
       const username = u.toLowerCase();
       if (await db.isBlacklisted(username)) { results.push(`❌ @${username} — blacklisted`); continue; }
       if (activeWatches.has(`ban_${username}`) || activeWatches.has(`unban_${username}`)) { results.push(`👀 @${username} — already watching`); continue; }
-      const info = await check(username);
+      const info = await check(username, { fastConfirm: true });
       if (!info) { results.push(`❌ @${username} — fetch failed, try again`); continue; }
       if (!info.banned) {
         await db.addAccount(username, message.channel.id, 'active', info.followers, message.guild?.id);
@@ -1360,7 +1599,7 @@ async function handleMessage(message) {
               await notifyDmUsers(username, `${EM.ban} **@${username}** has been banned!`);
             }
           } catch (err) { await db.incrementFail(username); }
-        }, checkInterval);
+        }, jitterInterval());
         activeWatches.set(`ban_${username}`, intv);
         results.push(`${EM.active} @${username} — ban watch started`);
       } else {
@@ -1372,7 +1611,7 @@ async function handleMessage(message) {
             if (pausedWatches.has(`unban_${username}`)) return;
             const infoa = await check(username);
             if (!infoa) return; // network error � skip this tick
-            if (!infoa.banned && !sent) {
+            if (!infoa.banned && !infoa.pending && !sent) {
               sent = true; clearInterval(intv); activeWatches.delete(`unban_${username}`);
               if (infoa.followers) await db.updateFollowers(username, infoa.followers);
               await db.removeAccount(username); await db.logEvent(username, 'recovered');
@@ -1381,7 +1620,7 @@ async function handleMessage(message) {
               await notifyDmUsers(username, `${EM.unban} **@${username}** has been recovered!`);
             }
           } catch (err) { await db.incrementFail(username); }
-        }, checkInterval);
+        }, jitterInterval());
         activeWatches.set(`unban_${username}`, intv);
         results.push(`${EM.banned} @${username} — unban watch started`);
       }
@@ -1417,10 +1656,10 @@ async function handleMessage(message) {
     if (!username) return message.channel.send({ embeds: [new EmbedBuilder().setTitle('❌ Missing Username').setDescription(`Usage: \`${PREFIX}followers <username> [threshold]\``).setColor(0xFFFFFF)] });
 
     const checking = await message.channel.send({ embeds: [new EmbedBuilder().setDescription(`${EM.load} Checking **@${username}**...`).setColor(0xFFFFFF)] });
-    const info = await check(username);
+    const info = await check(username, { fastConfirm: true });
     await checking.delete().catch(() => {});
 
-    if (!info) return message.channel.send({ embeds: [new EmbedBuilder().setTitle('❌ Error').setDescription(`Could not fetch **@${username}**. Try again.`).setColor(0xFFFFFF)] });
+    if (!info) return message.channel.send({ embeds: [new EmbedBuilder().setTitle('❌ Could not verify').setDescription(`Instagram blocked the check for **@${username}** (or the request timed out). Run \`,diag ${username}\` for details.`).setColor(0xFFFFFF)] });
 
     await db.addFollowerTrack(username, message.channel.id, info.followers, threshold, message.guild?.id);
     return message.channel.send({ embeds: [
@@ -1502,7 +1741,7 @@ async function handleMessage(message) {
       new EmbedBuilder()
         .setTitle('🤖 Bot Info')
         .setDescription(
-          `**Version:** 2.0.0\n` +
+          `**Version:** 2.0.5\n` +
           `**Uptime:** ${formatTimeTaken(BOT_START)}\n` +
           `**Prefix:** \`${PREFIX}\`\n` +
           `**Interval:** ${checkInterval / 1000}s\n` +
@@ -1530,7 +1769,7 @@ async function handleMessage(message) {
     await message.channel.send({ embeds: [new EmbedBuilder().setDescription(`⏰ Will check **@${username}** in **${timeStr}**`).setColor(0xFFFFFF)] });
 
     setTimeout(async () => {
-      const info = await check(username);
+      const info = await check(username, { fastConfirm: true });
       if (!info) {
         return message.channel.send({ embeds: [new EmbedBuilder().setTitle(`⏰ Reminder | @${username}`).setDescription('Could not fetch account status. Try again.').setColor(0xFFFFFF)] });
       }
@@ -1538,7 +1777,7 @@ async function handleMessage(message) {
         new EmbedBuilder()
           .setTitle(`⏰ Reminder | @${username}`)
           .setDescription(
-            `**Status:** ${info.banned ? ' Banned' : ' Active'}\n` +
+            `**Status:** ${info.banned ? '🔴 Banned' : (info.pending ? '⏳ Unconfirmed' : '🟢 Active')}\n` +
             `**Followers:** ${fmtNum(info.followers)} · **Following:** ${fmtNum(info.following)}`
           )
           .setColor(0xFFFFFF)

@@ -116,3 +116,23 @@ npm start
 - **Emoji / Urdu / Arabic text on the card is no longer rendered as □ boxes.** The card uses a font fallback stack (`Noto Sans`, `Noto Sans Arabic`, `Noto Sans Devanagari`, `DejaVu Sans`, `Liberation Sans`, `Noto Color Emoji`) and the Dockerfile now installs `fonts-dejavu-core`, `fonts-noto-core` and `fonts-noto-color-emoji`, so emoji and right-to-left scripts draw as real glyphs.
 - **Layout now fits the content:** stat columns are evenly spread across the full card width, avatar image uses cover-fit (never stretched), bio wraps with a divider line and the card height is computed from the number of bio lines (no dead space at the bottom, max 6 lines with `…`).
 - No changes to commands, DB, or startup behaviour.
+
+## 8. What's new in 2.0.5 (fake ban alerts fix)
+
+**Why false bans happened:** from a datacenter IP (Railway, VPS, cloud), Instagram answers anonymous requests with a login redirect or a **404 HTML "Page Not Found"** — for *every* account, including `@instagram` and `@zuck`. The bot treated any `404` as "account banned", so every watch turned into a fake ban alert.
+
+**What changed:**
+- **Only a real JSON answer can mark an account banned.** `404 + HTML page`, login redirects, 401/403/429, timeouts and empty bodies are all classified as **blocked** (skip the check, no alert) instead of banned.
+- **Canary guard:** before any ban verdict is accepted, a known-good control account (`CANARY_USERNAME`, default `instagram`) is checked. If the control account also reads as gone/blocked, Instagram is blocking the server and the verdict is thrown away.
+- **Ban confirmation:** a ban is announced only after `BAN_CONFIRM_COUNT` (default 2) consecutive *gone* verdicts, at least `BAN_CONFIRM_GAP_MS` (default 45s) apart. Any healthy reading resets the counter.
+- **Unconfirmed results never fire alerts** — including the "account recovered" side, so unban watches can't false-trigger either.
+- **New `,diag [username]` command** shows exactly what Instagram returned (verdict, evidence, page HTTP, API HTTP + JSON?, canary status, auth mode).
+- **Optional `IG_SESSIONID` (Instagram session cookie) and `IG_PROXY` (residential proxy)** — set either one and the checks become fully reliable from Railway.
+- Watches restored on boot are now staggered, `,interval` minimum raised to 60s.
+
+### Recommended setup on Railway
+Add **one** of these variables:
+- `IG_SESSIONID` — `sessionid` cookie of a throwaway Instagram account, or
+- `IG_PROXY` — `http://user:pass@host:port`
+
+Then run `,diag zuck` in Discord: you should see `Verdict: Active` and `Canary check: healthy`.
