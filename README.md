@@ -105,7 +105,13 @@ npm run build        # downloads Chrome for Puppeteer (not needed on Railway/Doc
 npm start
 ```
 
-## 6. What's new in 2.0.3 (card text fix)
+## 6. What's new in 2.0.4 (banned-account detection fix)
+
+- **Already-banned accounts are now detected correctly.** Counters used to be kept as strings, so a banned profile page reporting `0 Followers / 0 Following` counted as "has stats" and `/watch` showed it as active. Counters are now parsed to real numbers, and zero is treated as zero.
+- **Suspicious pages are verified against Instagram's profile JSON.** When the page is a login wall, unavailable, or reports 0 counters, the bot asks `web_profile_info`; `404 / user_not_found` means the account is gone → `🔴 Currently Banned` (watch for recovery), while a real user object means the account is alive (even with 0 counters).
+- `/watch` on a banned account now shows `🔴 Currently Banned` + recovery watch, same as before.
+
+## 7. What's new in 2.0.3 (card text fix)
 
 - **Emoji / Urdu / Arabic text on the card is no longer rendered as □ boxes.** The card uses a font fallback stack (`Noto Sans`, `Noto Sans Arabic`, `Noto Sans Devanagari`, `DejaVu Sans`, `Liberation Sans`, `Noto Color Emoji`) and the Dockerfile now installs `fonts-dejavu-core`, `fonts-noto-core` and `fonts-noto-color-emoji`, so emoji and right-to-left scripts draw as real glyphs.
 - **Layout now fits the content:** stat columns are evenly spread across the full card width, avatar image uses cover-fit (never stretched), bio wraps with a divider line and the card height is computed from the number of bio lines (no dead space at the bottom, max 6 lines with `…`).

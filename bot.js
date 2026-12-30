@@ -239,7 +239,15 @@ async function checkOnceInner(username) {
         if (!verified && /"verified"\s*:\s*true/.test(html)) verified = true;
         if (!verified && document.querySelector('svg[aria-label="Verified"]')) verified = true;
       } catch (_) {}
+      let unavailableHint = false;
+      let inactiveFlag = false;
+      try {
+        unavailableHint = /page isn'?t available|Sorry, this page|link you followed may be broken|page may have been removed/i.test(pageText);
+        inactiveFlag = /"is_active"\s*:\s*false|"user_not_found"/.test(html);
+      } catch (_) {}
       return {
+        unavailableHint,
+        inactiveFlag,
         ogDesc: contentOf('meta[property="og:description"]'),
         metaDesc: contentOf('meta[name="description"]'),
         ogImg: contentOf('meta[property="og:image"]'),
@@ -275,50 +283,85 @@ async function checkOnceInner(username) {
     const fromMeta = parseStats(data.metaDesc);
     const jc       = data.jsonCounts || {};
 
-    let followers = fromOg.followers || fromMeta.followers || jc.followers || null;
-    let following = fromOg.following || fromMeta.following || jc.following || null;
-    let posts     = fromOg.posts     || fromMeta.posts     || jc.posts     || null;
+    const toInt = (v) => {
+      if (v === null || v === undefined || v === '') return null;
+      const n = typeof v === 'number' ? v : parseNum(String(v));
+      if (n === null || n === undefined || n === '') return null;
+      const i = parseInt(n, 10);
+      return Number.isFinite(i) ? i : null;
+    };
+    const pick = (...vals) => {
+      for (const v of vals) {
+        if (v !== null && v !== undefined && v !== '') return v;
+      }
+      return null;
+    };
+
+    let followers = toInt(pick(fromOg.followers, fromMeta.followers, jc.followers));
+    let following = toInt(pick(fromOg.following, fromMeta.following, jc.following));
+    let posts     = toInt(pick(fromOg.posts,     fromMeta.posts,     jc.posts));
     let bio       = data.bio || '';
 
     const onLoginWall = /\/accounts\/login/i.test(data.url || '') || /Log in to Instagram/i.test(data.pageText || '');
+    const pageUnavailable = /page isn'?t available|Sorry, this page|link you followed may be broken|page may have been removed/i.test(
+      (data.pageText || '') + ' ' + (data.ogDesc || '') + ' ' + (data.metaDesc || '')
+    ) || !!data.unavailableHint;
+    const flagInactive = !!data.inactiveFlag || httpStatus === 404;
 
-    // Fallback: Instagram's own JSON endpoint with the public web app id.
-    // Needed when the profile HTML is a login wall or serves no counters.
-    if ((!followers || !following || !posts) && onLoginWall) {
+    // Verify suspicious pages (login wall, missing/zero counters, "not available")
+    // against Instagram's own profile JSON. A banned account returns 404 /
+    // user_not_found (-> gone); a live account with 0 counters still returns a user.
+    const suspicious =
+      onLoginWall || pageUnavailable || flagInactive ||
+      followers === null || following === null || posts === null ||
+      (followers === 0 && following === 0);
+
+    let apiState = null; // 'gone' | 'exists'
+    if (suspicious) {
       const apiRes = await page.evaluate(async (user) => {
         try {
           const r = await fetch(`https://www.instagram.com/api/v1/users/web_profile_info/?username=${encodeURIComponent(user)}`, {
             headers: { 'x-ig-app-id': '936619743392459', 'x-requested-with': 'XMLHttpRequest' },
             credentials: 'include'
           });
-          if (!r.ok) return null;
-          const j = await r.json();
+          let j = null;
+          try { j = await r.json(); } catch (_) {}
           const u = j && j.data && j.data.user;
-          if (!u) return null;
+          if (r.status === 404 || (j && /user_not_found/i.test(String(j.message || '')))) return { gone: true };
+          if (u && u.is_active === false) return { gone: true };
+          if (!u) return { gone: false, user: null, status: r.status };
           return {
-            followers: u.edge_followed_by ? u.edge_followed_by.count : (u.follower_count ?? null),
-            following: u.edge_follow ? u.edge_follow.count : (u.following_count ?? null),
-            posts: u.edge_owner_to_timeline_media ? u.edge_owner_to_timeline_media.count : (u.media_count ?? null),
-            pic: u.profile_pic_url_hd || u.profile_pic_url || '',
-            bio: u.biography || '',
-            verified: !!u.is_verified
+            gone: false,
+            status: r.status,
+            user: {
+              followers: u.edge_followed_by ? u.edge_followed_by.count : (u.follower_count ?? null),
+              following: u.edge_follow ? u.edge_follow.count : (u.following_count ?? null),
+              posts: u.edge_owner_to_timeline_media ? u.edge_owner_to_timeline_media.count : (u.media_count ?? null),
+              pic: u.profile_pic_url_hd || u.profile_pic_url || '',
+              bio: u.biography || '',
+              verified: !!u.is_verified
+            }
           };
         } catch (_) {
           return null;
         }
       }, username).catch(() => null);
 
-      if (apiRes) {
-        if (!followers && apiRes.followers != null) followers = String(apiRes.followers);
-        if (!following && apiRes.following != null) following = String(apiRes.following);
-        if (!posts && apiRes.posts != null)         posts     = String(apiRes.posts);
-        if (!data.ogImg && apiRes.pic) data.ogImg = apiRes.pic;
-        if (apiRes.bio) bio = apiRes.bio;
-        if (apiRes.verified) data.verified = true;
+      if (apiRes && apiRes.gone) {
+        apiState = 'gone';
+      } else if (apiRes && apiRes.user) {
+        apiState = 'exists';
+        const u = apiRes.user;
+        if (followers === null && u.followers != null) followers = toInt(u.followers);
+        if (following === null && u.following != null) following = toInt(u.following);
+        if (posts === null && u.posts != null)         posts     = toInt(u.posts);
+        if (!data.ogImg && u.pic) data.ogImg = u.pic;
+        if (!bio && u.bio) bio = u.bio;
+        if (u.verified) data.verified = true;
       }
     }
 
-    console.log(`[check] ${username} parsed: followers=${followers}, following=${following}, posts=${posts}`);
+    console.log(`[check] ${username} parsed: followers=${followers}, following=${following}, posts=${posts}, api=${apiState}, unavailable=${pageUnavailable}, status=${httpStatus}`);
 
     // Fetch real profile pic using browser's XHR (uses browser session/cookies)
     let profilePic = null;
@@ -358,14 +401,21 @@ async function checkOnceInner(username) {
     await browser.close();
     browser = null;
 
-    const pageUnavailable = /page isn'?t available|Sorry, this page|link you followed may be broken/i.test(data.pageText || '');
-    const hasStats = !!(followers || following);
-    if (!hasStats && !pageUnavailable && onLoginWall) {
+    const hasPositiveStats = (followers || 0) > 0 || (following || 0) > 0;
+
+    if (apiState === 'gone') {
+      // Confirmed by Instagram: account is gone / banned.
+      return { banned: true, followers: null, following: null, posts: null, profilePic: null, bio: '', isVerified: false };
+    }
+
+    if (apiState === null && !hasPositiveStats && !pageUnavailable && !flagInactive && onLoginWall) {
       // Login wall with no counters — treat as a fetch problem, not a ban.
       console.log(`[check] ${username} blocked by login wall, retrying later`);
       return null;
     }
-    const banned = !hasStats && (pageUnavailable || httpStatus === 404);
+
+    const banned = !hasPositiveStats && (pageUnavailable || flagInactive);
+
     return { banned, followers, following, posts, profilePic, bio, isVerified: !!data.verified };
 
   } catch (err) {
